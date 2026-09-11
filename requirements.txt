@@ -1,6 +1,10 @@
 pandas
 sqlalchemy
+psycopg[binary]
+geoalchemy2
 psycopg2-binary
 shapely
 boto3
 apache-airflow 
+python-dotenv
+geopandas
