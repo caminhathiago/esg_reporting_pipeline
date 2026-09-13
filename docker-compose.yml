@@ -44,20 +44,21 @@ services:
 
     volumes:
       - ./dags:/opt/airflow/dags
+      - ./src:/opt/airflow/src
       - ./logs:/opt/airflow/logs
 
     command:
       - bash
       - -c
       - |
-        airflow db migrate &&
+        airflow db migrate
         airflow users create \
           --username ${AIRFLOW_ADMIN_USERNAME} \
-          --password ${AIRFLOW_ADMIN_PASSWORD} \
           --firstname ${AIRFLOW_ADMIN_FIRSTNAME} \
           --lastname ${AIRFLOW_ADMIN_LASTNAME} \
           --role Admin \
-          --email ${AIRFLOW_ADMIN_EMAIL}
+          --email ${AIRFLOW_ADMIN_EMAIL} \
+          --password ${AIRFLOW_ADMIN_PASSWORD}
 
 
   airflow-webserver:
@@ -84,6 +85,7 @@ services:
 
     volumes:
       - ./dags:/opt/airflow/dags
+      - ./src:/opt/airflow/src
       - ./logs:/opt/airflow/logs
 
     command:
@@ -108,14 +110,38 @@ services:
     environment:
       AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: >-
         postgresql+psycopg2://${AIRFLOW_DB_USER}:${AIRFLOW_DB_PASSWORD}@postgres:5432/${AIRFLOW_DB_NAME}
+      AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://airflow-webserver:8080/execution/
 
     volumes:
       - ./dags:/opt/airflow/dags
+      - ./src:/opt/airflow/src
       - ./logs:/opt/airflow/logs
 
     command:
       - scheduler
 
+  airflow-dag-processor:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: capstone-airflow-dag-processor
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: >-
+        postgresql+psycopg2://${AIRFLOW_DB_USER}:${AIRFLOW_DB_PASSWORD}@postgres:5432/${AIRFLOW_DB_NAME}
+      AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://airflow-webserver:8080/execution/
+    volumes:
+      - ./dags:/opt/airflow/dags
+      - ./src:/opt/airflow/src
+      - ./logs:/opt/airflow/logs
+      
+    command:
+      - dag-processor
 
 volumes:
   airflow_postgres_data:

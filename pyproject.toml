@@ -8,8 +8,22 @@ version = "0.1.0"
 description = "Automation of ESG reports based on daily geospatial data"
 requires-python = ">=3.12"
 
+dependencies = [
+    "boto3",
+    "GeoAlchemy2",
+    "geopandas",
+    "pandas",
+    "psycopg[binary]",
+    "pyarrow",
+    "python-dotenv",
+    "SQLAlchemy",
+]
+
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
-esg_etl = ["data/*.json"]
+esg_etl = [
+    "data/*.json",
+    "database/sql/*.sql",
+]

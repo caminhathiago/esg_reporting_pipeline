@@ -2,6 +2,8 @@ import os
 import logging
 from pathlib import Path
 from importlib.resources import files
+from datetime import timedelta
+import io
 
 import pandas as pd
 import geopandas as gpd
@@ -15,7 +17,17 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-def setup_logger(log_path="logs/etl_pipeline.log"):
+# global variables
+AWS_S3_BUCKET = os.getenv("AWS_S3_BUCKET")
+AWS_S3_INCOMING_PREFIX = os.getenv("AWS_S3_INCOMING_PREFIX")
+AWS_S3_PROCESSED_PREFIX = os.getenv("AWS_S3_PROCESSED_PREFIX")
+AWS_S3_REJECTED_PREFIX = os.getenv("AWS_S3_REJECTED_PREFIX")
+AWS_S3_SUMMARY_PREFIX = os.getenv("AWS_S3_SUMMARY_PREFIX")
+AWS_S3_CLIMATE_PREFIX = os.getenv("AWS_S3_CLIMATE_PREFIX")
+AWS_S3_STATUS_PREFIX = os.getenv("AWS_S3_STATUS_PREFIX")
+EMAIL_ALERTS_TO = os.getenv("EMAIL_ALERTS_TO")
+
+def setup_logger_etl(log_path="logs/etl_pipeline.log"):
 
     Path(log_path).parent.mkdir(
         parents=True,
@@ -49,7 +61,13 @@ def setup_logger(log_path="logs/etl_pipeline.log"):
 
     return LOGGER
 
-LOGGER = setup_logger(log_path="logs/etl_pipeline.log")
+def setup_logger_dag():
+    logger = logging.getLogger("etl_pipeline")
+    logger.setLevel(logging.INFO)
+    logger.propagate = True
+    return logger
+
+LOGGER = setup_logger_dag()
 
 def get_s3_client():
 
@@ -66,10 +84,7 @@ def s3_object_exists(s3, bucket, key):
 
     try:
 
-        s3.head_object(
-            Bucket=bucket,
-            Key=key
-        )
+        s3.head_object(Bucket=bucket, Key=key)
 
         return True
 
@@ -80,8 +95,71 @@ def s3_object_exists(s3, bucket, key):
 
         raise
 
+def check_for_file_etl(run_date):
+
+    # Generate today's file name and s3 Key
+    today_file_name = f"addresses_{run_date:%Y%m%d}.csv"
+    today_file_key = f"{AWS_S3_INCOMING_PREFIX}{today_file_name}"
+
+    LOGGER.info("Checking for input file: %s", today_file_key)
+
+    # Initializing s3 client
+    s3 = get_s3_client()
+
+    # Check if today's file exist
+    if s3_object_exists(s3, AWS_S3_BUCKET, today_file_key):
+        LOGGER.info("Input file found: s3://%s/%s", AWS_S3_BUCKET, today_file_key)
+
+        return {
+            "status": "available",
+            "file_name": today_file_name,
+            "file_key": today_file_key,
+        }
+
+    # Today's file is missing
+    LOGGER.warning("Input file not found: %s", today_file_key)
+
+    # Check yesterday's file
+    previous_date = run_date - timedelta(days=1)
+    previous_file_name = f"addresses_{previous_date:%Y%m%d}.csv"
+    previous_file_key = f"{AWS_S3_INCOMING_PREFIX}{previous_file_name}"
+
+    previous_file_exists = s3_object_exists(s3, AWS_S3_BUCKET, previous_file_key)
+
+    # Both files are missing, then status equals "missing_consecutive_days",
+    # which will trigger an alert and failing the DAG
+    if not previous_file_exists:
+
+        message = "Input file not found for 2 consecutive days or more."
+
+        LOGGER.error(message)
+
+        return {
+            "status": "missing_consecutive_days",
+            "file_name": today_file_name,
+            "file_key": today_file_key,
+            "previous_file_name": previous_file_name,
+            "previous_file_key": previous_file_key,
+            "message": message,
+        }
+
+    # Only today's file is missing
+    message = f"Input file not found: {today_file_name}"
+
+    LOGGER.warning("Input file is missing for today, but the previous day's file exists.")
+
+    LOGGER.warning("No alert will be sent yet. A second consecutive missing day will trigger an alert.")
+
+    return {
+        "status": "missing_today",
+        "file_name": today_file_name,
+        "file_key": today_file_key,
+        "previous_file_name": previous_file_name,
+        "previous_file_key": previous_file_key,
+        "message": message,
+    }
+
 def load_csv_from_s3(file_name):
-    """Load a CSV file from S3 into a pandas DataFrame."""
 
     # define environment variables for s3 accessing
     bucket = os.getenv("AWS_S3_BUCKET")
@@ -94,10 +172,7 @@ def load_csv_from_s3(file_name):
     s3 = get_s3_client()
 
     # retrieve file object from s3
-    obj = s3.get_object(
-        Bucket=bucket,
-        Key=file_key,
-    )
+    obj = s3.get_object(Bucket=bucket, Key=file_key)
 
     # return dataframe from csv
     return pd.read_csv(obj["Body"])
@@ -147,7 +222,11 @@ def transform_records(df):
         df[col] = df[col].str.strip()
 
     # standardize state
-    us_states = files("esg_etl").joinpath("data/us_states.json")
+    us_states_path = files("esg_etl").joinpath("data/us_states.json")
+
+    import json
+    with us_states_path.open("r", encoding="utf-8") as f:
+        us_states = json.load(f)
 
     # create case-insensitive mapping
     state_mapping = {
@@ -175,8 +254,96 @@ def transform_records(df):
 
     return gdf
 
+def validate_and_transform_etl(file_name, rejection_threshold=0.05,):
+
+    LOGGER.info("Starting validation and transformation for %s", file_name)
+
+    # --------------------------------------------------------------
+    # Load input file
+
+    LOGGER.info("Loading file: %s", file_name)
+
+    df = load_csv_from_s3(file_name)
+
+    LOGGER.info("Loaded %d records from %s", len(df), file_name)
+
+    # --------------------------------------------------------------
+    # Validate records
+
+    valid_df, rejected_records = validate_records(df)
+
+    LOGGER.info("Validation completed: %d valid, %d rejected", len(valid_df), len(rejected_records))
+
+    # --------------------------------------------------------------
+    # Transform valid records
+
+    gdf = transform_records(valid_df)
+
+    LOGGER.info("Transformation completed: %d records", len(gdf))
+
+    # --------------------------------------------------------------
+    # Calculate rejection rate
+    
+
+    n_processed = len(gdf)
+    n_rejected = len(rejected_records)
+    n_total = len(df)
+
+    rejection_rate = n_rejected / n_total if n_total > 0 else 0
+
+    LOGGER.info("Rejection rate: %.2f%%", rejection_rate * 100)
+
+    # --------------------------------------------------------------
+    # Determine whether rejection threshold was exceeded
+
+    high_rejection_rate = rejection_rate > rejection_threshold
+
+    if high_rejection_rate:
+        LOGGER.warning("High rejection rate detected: %.2f%%", rejection_rate * 100)
+    else:
+        LOGGER.info("Rejection rate is within acceptable limits")
+
+    # --------------------------------------------------------------
+    # Store temporary files on S3
+
+    processed_key = f"{AWS_S3_PROCESSED_PREFIX}{file_name.replace('.csv', '.parquet')}"
+    rejected_key = f"{AWS_S3_REJECTED_PREFIX}{file_name}"
+
+    s3 = get_s3_client()
+
+    # Write processed as GeoParquet
+    buffer = io.BytesIO()
+    gdf.to_parquet(buffer, index=False)
+    buffer.seek(0)
+    s3.put_object(Bucket=AWS_S3_BUCKET, Key=processed_key, Body=buffer.getvalue())
+
+    LOGGER.info("Processed data written to s3://%s/%s", AWS_S3_BUCKET, processed_key)
+
+    # Write rejected records as CSVs
+    if not rejected_records.empty:
+
+        rejected_csv = rejected_records.to_csv(index=False)
+        s3.put_object(Bucket=AWS_S3_BUCKET, Key=rejected_key, Body=rejected_csv.encode("utf-8"))
+
+        LOGGER.info("Rejected records written to s3://%s/%s", AWS_S3_BUCKET, rejected_key)
+
+    # --------------------------------------------------------------
+    # Return workflow result
+
+    return {
+        "file_name": file_name,
+        "processed_key": processed_key,
+        "rejected_key": rejected_key,
+        "processed": n_processed,
+        "rejected": n_rejected,
+        "total": n_total,
+        "rejection_rate": rejection_rate,
+        "high_rejection_rate": high_rejection_rate,
+        "rejection_threshold": rejection_threshold,
+    }
+
 def compose_email_alert(alert_type, **kwargs):
-        # n_processed, n_rejected, rejection_rate, rejection_threshold, context):
+    # Composes custom email alert contents based on alert type
 
     valid_alert_types = ("high_rejection", "two_days_missing")
 
@@ -246,7 +413,7 @@ def connect_to_postgis():
     return engine
 
 def load_to_postgis(gdf, engine):
-    """Insert new addresses and update existing addresses."""
+    # Upsert records to a PostgreSQL/PostGIS database
 
     metadata = MetaData()
 
@@ -304,46 +471,330 @@ def load_to_postgis(gdf, engine):
 
     return inserted, updated
 
-# def write_log_summary(df, rejected_records, output_path):
-#     # Save pipeline summary information to text
-#     pass
+def load_to_database_etl(processed_key):
+    # Reads a temporary GeoParquet file stored on S3 and loads it into a PostgreSQL/PostGIS database
+
+    # Load valid rows into current_addresses
+    LOGGER.info("Loading processed data from s3://%s/%s", AWS_S3_BUCKET, processed_key)
+
+    # --------------------------------------------------------------
+    # Read processed GeoParquet from S3
+
+    s3 = get_s3_client()
+
+    obj = s3.get_object(Bucket=AWS_S3_BUCKET, Key=processed_key)
+
+    gdf = gpd.read_parquet(io.BytesIO(obj["Body"].read()))
+
+    LOGGER.info("Loaded %d records from processed Parquet", len(gdf))
+
+    # --------------------------------------------------------------
+    # Connect to PostGIS
+
+    LOGGER.info("Connecting to PostgreSQL/PostGIS")
+
+    engine = connect_to_postgis()
+
+    # --------------------------------------------------------------
+    # Load data into current_addresses
+
+    inserted, updated = load_to_postgis(gdf, engine)
+
+    LOGGER.info("PostGIS load completed: %d inserted, %d updated", inserted, updated)
+
+
+    return {
+        "inserted": inserted,
+        "updated": updated,
+    }
+
+def write_log_summary(file_name, total, processed, rejected, rejection_rate, inserted, updated, output_path):
+
+    summary_contents = f"""
+        Address ETL run summary
+        ------------------------
+        File:             {file_name}
+        Total records:    {total}
+        Processed:        {processed}
+        Rejected:         {rejected}
+        Rejection rate:   {rejection_rate:.2%}
+        Inserted:         {inserted}
+        Updated:          {updated}
+    """.strip()
+
+    #save txt file to logs
+    with open(output_path, "w", encoding="utf-8") as file:
+        file.write(summary_contents)
+
+    return summary_contents
+
+def log_summary_etl(
+    validation_result,
+    load_result,
+    output_path,
+):
+    file_name = validation_result["file_name"]
+    total = validation_result["total"]
+    processed = validation_result["processed"]
+    rejected = validation_result["rejected"]
+    rejection_rate = validation_result["rejection_rate"]
+
+    inserted = load_result["inserted"]
+    updated = load_result["updated"]
+
+    summary = write_log_summary(
+        file_name=file_name,
+        total=total,
+        processed=processed,
+        rejected=rejected,
+        rejection_rate=rejection_rate,
+        inserted=inserted,
+        updated=updated,
+        output_path=output_path,
+    )
+
+    LOGGER.info(summary)
+
+    return summary
+
+def load_sql(filename):
+    sql_path = files("esg_etl.database.sql").joinpath(filename)
+
+    with sql_path.open("r", encoding="utf-8") as file:
+        return file.read()
+
+def generate_esg_report_etl(total_addresses, run_date):
+
+    # Connect to PostGIS
+    engine = connect_to_postgis()
+
+    # --------------------------------------------------------------
+    # Run pre-defined queries to support analysis
+
+    risk_counts = pd.read_sql(
+        load_sql("risk_counts_with_zeros.sql"),
+        engine
+    )
+
+    exposure = pd.read_sql(
+        load_sql("overall_climate_exposure.sql"),
+        engine
+    )
+
+    climate_risk_zones = pd.read_sql(
+                load_sql("climate_risk_zones.sql"),
+                engine
+            )
+
+    states_in_climate_risk_zones = pd.read_sql(
+        load_sql("states_in_climate_risk_zones.sql"),
+        engine
+    )
+
+   
+    # --------------------------------------------------------------
+    # Extract climate-risk metrics
+
+    # compute climate-risk types, statuses, codes, counts, states
+    # and counts of addresses by type and status, as well as percenteges
+
+    climate_risk_types = ", ".join(climate_risk_zones['risk_type'].unique())
+    climate_risk_types_count = len(climate_risk_zones['risk_type'].unique())
+
+    climate_risk_status= ", ".join(climate_risk_zones['status'].unique())
+    climate_risk_status_count = len(climate_risk_zones['status'].unique())
+
+    climate_risk_zones_codes = ", ".join("CRZ" + climate_risk_zones['id'].astype(str))
+
+    risk_counts = {
+        (row["risk_type"], row["status"]): int(row["address_count"])
+        for _, row in risk_counts.iterrows()
+    }
+
+    states_in_climate_risk_zones_unique = states_in_climate_risk_zones['state_code'].unique()
+    states_in_climate_risk_zones_count = len(states_in_climate_risk_zones_unique)
+
+    flood_high = risk_counts[("flood", "high")]
+    flood_moderate = risk_counts[("flood", "moderate")]
+    flood_low = risk_counts[("flood", "low")]
+
+    heat_high = risk_counts[("heat", "high")]
+    heat_moderate = risk_counts[("heat", "moderate")]
+    heat_low = risk_counts[("heat", "low")]
+
+    climate_priority_addresses = int(
+        exposure.loc[0, "climate_priority_addresses"]
+    )
+
+    climate_priority_percentage = (
+        climate_priority_addresses / total_addresses * 100
+        if total_addresses > 0
+        else 0
+    )
+
+    # --------------------------------------------------------------
+    # Generate report
+
+    report = f"""
+Climate and ESG Risk Summary
+=============================
+
+Run date: {run_date:%Y-%m-%d}
+
+Climate Risk Zones (latest published)
+------------------
+
+
+Climate Risk Zone codes: {climate_risk_zones_codes}
+
+Types: {climate_risk_types}
+Types Count: {climate_risk_types_count}
+
+Status: {climate_risk_status}
+Status Count: {climate_risk_status_count} 
+
+States containing CRZ: {", ".join(states_in_climate_risk_zones_unique)}
+States containing CRZ Count: {states_in_climate_risk_zones_count}
+
+
+Address coverage
+----------------
+Valid addresses processed:                         {total_addresses:,}
+Addresses in moderate/high climate-risk zones:    {climate_priority_addresses:,}
+Percentage exposed:                                {climate_priority_percentage:.2f}%
+
+Flood risk
+----------
+High risk:                                         {flood_high:,}
+Moderate risk:                                     {flood_moderate:,}
+Low risk:                                          {flood_low:,}
+
+Heat risk
+---------
+High risk:                                         {heat_high:,}
+Moderate risk:                                     {heat_moderate:,}
+Low risk:                                          {heat_low:,}
+
+Operational interpretation
+---------------------------
+{states_in_climate_risk_zones_count} states contain at least one type
+of climate risk zone, with {climate_priority_percentage:.2f}% of valid addresses
+are located within moderate or high climate-risk zones. Flood risk 
+includes {flood_high:,} high-risk locations, while {heat_high:,} locations 
+are classified as high heat risk.
+
+These results identify locations where climate exposure may need to
+be considered when prioritising service delivery, operational planning,
+and resource allocation. High-risk locations should be considered for
+closer monitoring as part of ongoing ESG and climate-risk management.
+""".strip()
+
+    LOGGER.info("Climate and ESG report generated:\n%s", report)
+
+    # --------------------------------------------------------------
+    # Save report to S3
+
+    summary_key = f"climate/climate_esg_summary_{run_date:%Y%m%d}.txt"
+
+    s3 = get_s3_client()
+
+    s3.put_object(
+        Bucket=AWS_S3_BUCKET,
+        Key=summary_key,
+        Body=report.encode("utf-8"),
+        ContentType="text/plain",
+    )
+
+    LOGGER.info("Climate and ESG report saved to s3://%s/%s", AWS_S3_BUCKET, summary_key)
+
+    return {
+        "summary_key": summary_key,
+        "climate_priority_addresses": climate_priority_addresses,
+        "climate_priority_percentage": climate_priority_percentage,
+    }
+
 
 
 if __name__ == "__main__":
-   
+
+    LOGGER = setup_logger_etl(log_path="logs/etl_pipeline.log")
+
     LOGGER.info("Starting ETL pipeline")
 
-    # Load incoming file
-    LOGGER.info("Loading addresses_sample.csv")
-    # df = load_csv_from_s3(file_name="addresses_sample.csv")
-    df = pd.read_csv("tests/addresses_sample.csv")
+    # --------------------------------------------------------------
+    # Run configuration
 
-    # Validate
-    LOGGER.info("Validating records")
-    df, rejected_records = validate_records(df)
+    run_date = pd.Timestamp.now()
+    file_name = "addresses_sample.csv"
 
-    # Transform
-    LOGGER.info("Transforming records")
-    gdf = transform_records(df)
+    rejection_threshold = 0.05
 
-    LOGGER.info("Processed rows: %d records", len(gdf))
-    LOGGER.info("Rejected rows: %d records", len(rejected_records))
+    # --------------------------------------------------------------
+    # Check input file
 
-    # Establish database connection string
-    LOGGER.info("Connecting to PostgreSQL/PostGIS")
-    engine = connect_to_postgis()
+    LOGGER.info("Checking for input file")
 
-    # Load
+    file_result = check_for_file_etl(run_date)
+
+    if file_result["status"] != "available":
+
+        LOGGER.error("ETL stopped: %s", file_result["message"])
+
+        raise RuntimeError(file_result["message"])
+    
+    file_name = file_result["file_name"]
+
+    # --------------------------------------------------------------
+    # Validate and transform
+
+    LOGGER.info("Validating and transforming %s", file_name)
+
+    validation_result = validate_and_transform_etl(
+        file_name=file_name,
+        rejection_threshold=rejection_threshold,
+    )
+
+    # --------------------------------------------------------------
+    # Report validation results
+
+    LOGGER.info("Processed rows: %d", validation_result["processed"])
+    LOGGER.info("Rejected rows: %d", validation_result["rejected"])
+    LOGGER.info("Rejection rate: %.2f%%", validation_result["rejection_rate"] * 100)
+
+    # --------------------------------------------------------------
+    # Load into PostgreSQL/PostGIS
+
     LOGGER.info("Loading records into PostgreSQL/PostGIS")
-    inserted, updated = load_to_postgis(gdf, engine)
+
+    load_result = load_to_database_etl(processed_key=validation_result["processed_key"])
 
     LOGGER.info("Database load completed")
-    LOGGER.info("Inserted records: %d", inserted)
-    LOGGER.info("Updated records: %d", updated)
+    LOGGER.info("Inserted records: %d", load_result["inserted"])
+    LOGGER.info("Updated records: %d", load_result["updated"])
 
-    # Log summary
-    # This pre-defined function is no longer needed as the logging is already handled by the logger
-    # write_log_summary(gdf, rejected_records, output_path="logs/")
+    # --------------------------------------------------------------
+    # Generate ESG report
+
+    LOGGER.info("Generating climate and ESG report")
+
+    esg_result = generate_esg_report_etl(
+        total_addresses=validation_result["processed"],
+        run_date=run_date,
+    )
+
+    LOGGER.info("ESG report generated: %s", esg_result["summary_key"])
+
+    # --------------------------------------------------------------
+    # Write ETL run summary
+
+    output_path = f"logs/{file_name}_log_summary.txt"
+
+    log_summary_etl(
+        validation_result=validation_result,
+        load_result=load_result,
+        output_path=output_path,
+    )
 
     LOGGER.info("ETL pipeline completed successfully")
+
     print("ETL pipeline run complete.")
