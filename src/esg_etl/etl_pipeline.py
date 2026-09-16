@@ -7,9 +7,10 @@ import io
 
 import pandas as pd
 import geopandas as gpd
+import folium
 from shapely.geometry import Point
 import boto3
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 from sqlalchemy import MetaData, Table, select, func
 from sqlalchemy.dialects.postgresql import insert
 from geoalchemy2.shape import from_shape
@@ -26,6 +27,7 @@ AWS_S3_SUMMARY_PREFIX = os.getenv("AWS_S3_SUMMARY_PREFIX")
 AWS_S3_CLIMATE_PREFIX = os.getenv("AWS_S3_CLIMATE_PREFIX")
 AWS_S3_STATUS_PREFIX = os.getenv("AWS_S3_STATUS_PREFIX")
 EMAIL_ALERTS_TO = os.getenv("EMAIL_ALERTS_TO")
+CARTO_API_KEY = os.getenv("CARTO_API_KEY")
 
 def setup_logger_etl(log_path="logs/etl_pipeline.log"):
 
@@ -562,6 +564,193 @@ def load_sql(filename):
 
     with sql_path.open("r", encoding="utf-8") as file:
         return file.read()
+
+def load_climate_risk_map_data():
+
+    LOGGER.info("Loading data to feed interactive maps...")
+
+    engine = connect_to_postgis()
+
+    LOGGER.info("Loading US states...")
+    
+    states_gdf = gpd.read_postgis(
+        """
+        SELECT state_code, state_name, geom
+        FROM us_states
+        """,
+        engine,
+        geom_col="geom",
+    )
+
+    LOGGER.info(f"Loaded {len(states_gdf)} states")
+
+    LOGGER.info("Loading climate-risk zones...")
+
+    risk_zones_gdf = gpd.read_postgis(
+        """
+        SELECT id, risk_type, status, geom
+        FROM climate_risk_zones
+        """,
+        engine,
+        geom_col="geom",
+    )
+
+    LOGGER.info(f"Loaded {len(risk_zones_gdf)} climate-risk zones")
+
+    LOGGER.info("Loading addresses...")
+
+    addresses_gdf = gpd.read_postgis(
+        """
+        SELECT
+            address_id, city, state, zip, geometry
+        FROM current_addresses
+        """,
+        engine,
+        geom_col="geometry",
+    )
+
+    LOGGER.info(f"Loaded {len(addresses_gdf)} addresses")
+
+    return states_gdf, risk_zones_gdf, addresses_gdf
+
+def generate_climate_risk_map(
+    states_gdf,
+    risk_zones_gdf,
+    addresses_gdf,
+    risk_type,
+    run_date
+):
+    risk_zones = risk_zones_gdf[risk_zones_gdf["risk_type"] == risk_type].copy()
+
+    # centre from risk zones
+    minx, miny, maxx, maxy = risk_zones.total_bounds
+    map_center = [
+        (miny + maxy) / 2,
+        (minx + maxx) / 2,
+    ]
+
+    carto_tiles = (
+        "https://{s}.basemaps.cartocdn.com/"
+        "rastertiles/voyager/{z}/{x}/{y}.png"
+        f"?key={CARTO_API_KEY}"
+    )
+
+    m = folium.Map(
+        location=map_center,
+        zoom_start=4,
+        tiles=None,
+    )
+
+    folium.TileLayer(
+        tiles=carto_tiles,
+        name="CARTO Voyager",
+        attr=(
+            '&copy; <a href="https://www.openstreetmap.org/copyright">'
+            "OpenStreetMap</a> contributors, "
+            '&copy; <a href="https://carto.com/attributions">'
+            "CARTO</a>"
+        ),
+        subdomains="abcd",
+        max_zoom=20,
+    ).add_to(m)
+
+    # US States -------------------------------------------------------
+    folium.GeoJson(
+        states_gdf.to_json(),
+        name="US States",
+        style_function=lambda feature: {
+            "fillColor": "#0084FF",
+            "color": "#555555",
+            "weight": 0.8,
+            "fillOpacity": 0.15,
+        },
+    ).add_to(m)
+
+    # Climate-risk zones ---------------------------------------------
+    status_colors = {
+    "high": "red",
+    "moderate": "yellow",
+    "low": "green",
+}
+
+    for status, color in status_colors.items():
+
+        status_zones = risk_zones[
+            risk_zones["status"] == status
+        ].copy()
+
+        if status_zones.empty:
+            continue
+
+        folium.GeoJson(
+            status_zones.to_json(),
+            name=f"{status.title()} risk",
+            style_function=lambda feature, color=color: {
+                "fillColor": color,
+                "color": color,
+                "weight": 2,
+                "fillOpacity": 0.4,
+            },
+            tooltip=folium.GeoJsonTooltip(
+                fields=["risk_type", "status", "id"],
+                aliases=["Risk type", "Status", "Zone ID"],
+            ),
+        ).add_to(m)
+
+    # Addresses ---------------------------------------------------
+    for _, row in addresses_gdf.iterrows():
+
+        point = row.geometry
+
+        folium.CircleMarker(
+            location=[
+                point.y,
+                point.x,
+            ],
+            radius=3,
+            popup=(
+                f"Address ID: {row['address_id']}<br>"
+                f"City: {row['city']}<br>"
+                f"State: {row['state']}<br>"
+                f"ZIP: {row['zip']}"
+            ),
+            fill=True,
+            fill_opacity=0.8,
+        ).add_to(m)
+
+    # Layer control ---------------------------------------------------------
+
+    folium.LayerControl().add_to(m)
+
+    # Legend ---------------------------------------------------------
+
+    map_risk_type = {
+    "flood": "Flood Risk",
+    "heat": "Heat Risk",
+    }
+
+    legend_path = files("esg_etl.data").joinpath("interactive_map_legend.html")
+
+    with legend_path.open("r", encoding="utf-8") as file:
+        legend_html = file.read()
+
+    legend_html = legend_html.format(climate_risk_mapping=map_risk_type[risk_type])
+
+    m.get_root().html.add_child(folium.Element(legend_html))
+
+    # save html to S3 ---------------------------------------------------
+    map_html_key = f"climate/{risk_type}_risk_zones_interactive_map_{run_date:%Y%m%d}.html"
+
+    s3 = get_s3_client()
+
+    s3.put_object(
+        Bucket=AWS_S3_BUCKET,
+        Key=map_html_key,
+        Body=m.get_root().render().encode("utf-8"),
+        ContentType="text/html",
+    )
+
+    return m
 
 def generate_esg_report_etl(total_addresses, run_date):
 

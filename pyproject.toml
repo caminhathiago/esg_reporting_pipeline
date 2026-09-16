@@ -17,6 +17,7 @@ dependencies = [
     "pyarrow",
     "python-dotenv",
     "SQLAlchemy",
+    "folium",
 ]
 
 [tool.setuptools.packages.find]
@@ -25,5 +26,6 @@ where = ["src"]
 [tool.setuptools.package-data]
 esg_etl = [
     "data/*.json",
+    "data/*.html",
     "database/sql/*.sql",
 ]
