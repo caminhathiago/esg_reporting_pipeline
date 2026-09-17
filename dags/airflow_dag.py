@@ -16,6 +16,8 @@ from esg_etl.etl_pipeline import (
     compose_email_alert,
     load_to_database_etl,
     log_summary_etl,
+    load_climate_risk_map_data,
+    generate_climate_risk_map,
     generate_esg_report_etl
 )
 
@@ -26,22 +28,21 @@ AWS_S3_PROCESSED_PREFIX = os.getenv("AWS_S3_PROCESSED_PREFIX")
 AWS_S3_REJECTED_PREFIX = os.getenv("AWS_S3_REJECTED_PREFIX")
 AWS_S3_SUMMARY_PREFIX = os.getenv("AWS_S3_SUMMARY_PREFIX")
 AWS_S3_CLIMATE_PREFIX = os.getenv("AWS_S3_CLIMATE_PREFIX")
-AWS_S3_STATUS_PREFIX = os.getenv("AWS_S3_STATUS_PREFIX")
 EMAIL_ALERTS_TO = os.getenv("EMAIL_ALERTS_TO")
 
 
 default_args = {
     "owner": "airflow",
-    "retries": 3,
-    "retry_delay": timedelta(minutes=5),
+    "retries": 1,
+    "retry_delay": timedelta(seconds=5),
     "email": [EMAIL_ALERTS_TO],
     "email_on_failure": True,
 }
 
 with DAG(
     dag_id="address_update_pipeline",
-    start_date=datetime(2026, 9, 13),
-    schedule="0 2 * * *",
+    start_date=None,#datetime(2026, 9, 13),
+    schedule=None,#"0 2 * * *",
     catchup=False,
     default_args=default_args,
 ) as dag:
@@ -183,6 +184,26 @@ with DAG(
             run_date=context["logical_date"]
             )
 
+        states_gdf, risk_zones_gdf, addresses_gdf = load_climate_risk_map_data()
+
+        for risk_type in risk_zones_gdf["risk_type"].dropna().unique():
+        
+                print(f"Generating {risk_type} risk map...")
+        
+                risk_type_zones = risk_zones_gdf.loc[
+                    risk_zones_gdf["risk_type"] == risk_type
+                ].copy()
+        
+                climate_map = generate_climate_risk_map(
+                    risk_type=risk_type,
+                    states_gdf=states_gdf,
+                    risk_zones_gdf=risk_type_zones,
+                    addresses_gdf=addresses_gdf,
+                    run_date=context['logical_date']
+                )
+
+            
+
     def log_summary(**context):
 
         ti = context["ti"]
@@ -205,6 +226,7 @@ with DAG(
             validation_result=validation_result,
             load_result=load_result,
             output_path=output_path,
+            run_date=context['logical_date']
         )
     # DAG TASKS AND WORKFLOW DEFINITION ------------------------------
 

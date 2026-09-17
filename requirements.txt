@@ -8,3 +8,4 @@ boto3
 apache-airflow 
 python-dotenv
 geopandas
+folium
