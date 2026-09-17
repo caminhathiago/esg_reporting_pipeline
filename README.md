@@ -1,3 +1,5 @@
+# ESG Reporting Pipeline Project
+
 # 1. Project Overview
 
 This project implements an automated data pipeline for generating ESG and climate-risk reporting for address records located within defined climate-risk zones.
