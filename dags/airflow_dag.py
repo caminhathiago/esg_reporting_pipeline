@@ -28,7 +28,6 @@ AWS_S3_PROCESSED_PREFIX = os.getenv("AWS_S3_PROCESSED_PREFIX")
 AWS_S3_REJECTED_PREFIX = os.getenv("AWS_S3_REJECTED_PREFIX")
 AWS_S3_SUMMARY_PREFIX = os.getenv("AWS_S3_SUMMARY_PREFIX")
 AWS_S3_CLIMATE_PREFIX = os.getenv("AWS_S3_CLIMATE_PREFIX")
-AWS_S3_STATUS_PREFIX = os.getenv("AWS_S3_STATUS_PREFIX")
 EMAIL_ALERTS_TO = os.getenv("EMAIL_ALERTS_TO")
 
 
@@ -227,6 +226,7 @@ with DAG(
             validation_result=validation_result,
             load_result=load_result,
             output_path=output_path,
+            run_date=context['logical_date']
         )
     # DAG TASKS AND WORKFLOW DEFINITION ------------------------------
 

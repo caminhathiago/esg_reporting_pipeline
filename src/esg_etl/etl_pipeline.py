@@ -25,7 +25,6 @@ AWS_S3_PROCESSED_PREFIX = os.getenv("AWS_S3_PROCESSED_PREFIX")
 AWS_S3_REJECTED_PREFIX = os.getenv("AWS_S3_REJECTED_PREFIX")
 AWS_S3_SUMMARY_PREFIX = os.getenv("AWS_S3_SUMMARY_PREFIX")
 AWS_S3_CLIMATE_PREFIX = os.getenv("AWS_S3_CLIMATE_PREFIX")
-AWS_S3_STATUS_PREFIX = os.getenv("AWS_S3_STATUS_PREFIX")
 EMAIL_ALERTS_TO = os.getenv("EMAIL_ALERTS_TO")
 CARTO_API_KEY = os.getenv("CARTO_API_KEY")
 
@@ -534,6 +533,7 @@ def log_summary_etl(
     validation_result,
     load_result,
     output_path,
+    run_date,
 ):
     file_name = validation_result["file_name"]
     total = validation_result["total"]
@@ -556,6 +556,22 @@ def log_summary_etl(
     )
 
     LOGGER.info(summary)
+
+    # saving log summary to S3 ----------------------------
+
+    summary_key = f"summary/log_summary_{run_date:%Y%m%d}.txt"
+    
+    s3 = get_s3_client()
+
+    s3.put_object(
+        Bucket=AWS_S3_BUCKET,
+        Key=summary_key,
+        Body=summary.encode("utf-8"),
+        ContentType="text/plain",
+    )
+
+    LOGGER.info("Log summary saved to s3://%s/%s", AWS_S3_BUCKET, summary_key)
+
 
     return summary
 
@@ -738,18 +754,7 @@ def generate_climate_risk_map(
 
     m.get_root().html.add_child(folium.Element(legend_html))
 
-    # save html to S3 ---------------------------------------------------
-    map_html_key = f"climate/{risk_type}_risk_zones_interactive_map_{run_date:%Y%m%d}.html"
-
-    s3 = get_s3_client()
-
-    s3.put_object(
-        Bucket=AWS_S3_BUCKET,
-        Key=map_html_key,
-        Body=m.get_root().render().encode("utf-8"),
-        ContentType="text/html",
-    )
-
+   
     return m
 
 def generate_esg_report_etl(total_addresses, run_date):
